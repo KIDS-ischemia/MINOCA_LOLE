@@ -1,0 +1,1676 @@
+---
+title: "Estimate loss in life expectancy"
+author: "Jonathan Tjerkaski"
+date: "2026-10-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Aim
+
+Run flexible survival parametric model to examine excess mortality in MINOCA patients after adjusting for confounders
+
+# Load packages
+
+```{r}
+
+# Packages
+library(MASS)
+library(tidyverse)
+library(broom)
+library(lubridate)
+library(glue)
+library(rlang)
+library(naniar) 
+library(scales)
+library(cowplot)
+library(ggh4x)
+library(survival)
+library(furrr)
+library(future)
+library(rstpm2)
+library(knitr)
+library(kableExtra)
+library(conflicted)
+library(cuRe)
+
+
+conflict_prefer("select", "dplyr")
+conflict_prefer("filter", "dplyr")
+
+
+```
+
+# Load patient data
+
+```{r}
+
+# FUll data
+
+study_population <- readRDS(
+  "../derived_data/study_population.rds"
+  ) %>%
+   # Create dummies for factor vars
+  fastDummies::dummy_columns(
+    select_columns = c("educ", "income"),
+    remove_selected_columns = T,
+    remove_first_dummy = TRUE #avoid issues with multicollinearity
+    ) %>%
+  # remove missing categories for dummy vars
+  select(-ends_with("_NA"), - c(exit, dob, year)) %>% 
+  select(-c(ef, st_elevation, acute_heart_failure))
+
+# Subgroup analysis data
+
+study_population_ef <- readRDS(
+  "../derived_data/study_population.rds"
+  ) %>%
+   # Create dummies for factor vars
+  fastDummies::dummy_columns(
+    select_columns = c("educ", "income"),
+    remove_selected_columns = T,
+    remove_first_dummy = TRUE #avoid issues with multicollinearity
+    ) %>%
+  # remove missing categories for dummy vars
+  select(-ends_with("_NA"), - c(exit, dob, year)) %>% 
+  select(-c(st_elevation, acute_heart_failure))
+
+```
+
+# Check missing 
+
+```{r, eval = F}
+
+missing_data <- miss_var_summary(
+  study_population
+  )
+
+```
+
+# Complete cases
+
+```{r}
+
+original_counts <- study_population %>% 
+  count(case)
+
+study_population <- study_population %>%  drop_na()
+
+final_counts <- study_population %>% 
+  count(case)
+
+# 4. compare
+exclusion_summary <- original_counts %>%
+  rename(n_before = n) %>%
+  left_join(final_counts %>% rename(n_after = n), by = "case") %>%
+  mutate(excluded = n_before - n_after)
+
+```
+
+# Read custom ratetable objects
+
+```{r}
+
+custom_ratetable_adjusted <- readRDS(file = "../derived_data/adjusted_ratetable_control.RDS") 
+
+```
+
+# Select cases
+
+```{r}
+
+# main analysis
+
+case_population <- study_population %>% 
+  filter(case == 1) %>% 
+  select(-case)
+
+# subgroup analyses
+
+case_population_ef_impaired <- study_population_ef %>%
+  drop_na() %>% 
+  filter(case == 1, ef == 1) %>% 
+  select(-case)
+
+case_population_ef_normal <- study_population_ef %>%
+  drop_na() %>% 
+  filter(case == 1, ef == 0) %>% 
+  select(-case)
+
+case_population_male <- study_population %>%
+  drop_na() %>% 
+  filter(case == 1, sex == 1) %>% 
+  select(-case)
+
+case_population_female <- study_population %>%
+  drop_na() %>% 
+  filter(case == 1, sex == 0) %>% 
+  select(-case)
+
+```
+
+# Median follow up and n events
+
+```{r}
+
+# Median follow-up using reverse Kaplan-Meier
+
+reverse_km <- survfit(
+  Surv(
+    time = time_to_death_days,
+    event = dead == 0
+  ) ~ 1,
+  data = case_population
+)
+
+report <- broom::glance(reverse_km) %>%
+  transmute(
+    n = nrow(case_population),
+
+    deaths = sum(
+      case_population$dead == 1,
+      na.rm = TRUE
+    ),
+
+    person_years = sum(
+      case_population$time_to_death_days,
+      na.rm = TRUE
+    ) / 365.25,
+
+    median_followup_days = median,
+    median_LCL_days = conf.low,
+    median_UCL_days = conf.high,
+
+    median_followup_years = median / 365.25,
+    median_LCL_years = conf.low / 365.25,
+    median_UCL_years = conf.high / 365.25
+  )
+
+report_table <- report %>%
+  transmute(
+    `Number of patients` = n,
+    `Deaths` = deaths,
+    `Person-years of follow-up` = person_years,
+    `Median follow-up (days)` = median_followup_days,
+    `95% CI lower (days)` = median_LCL_days,
+    `95% CI upper (days)` = median_UCL_days,
+    `Median follow-up (years)` = median_followup_years,
+    `95% CI lower (years)` = median_LCL_years,
+    `95% CI upper (years)` = median_UCL_years
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "Measure",
+    values_to = "Value"
+  )
+
+tbl <- report_table %>%
+  kable(
+    format = "html",
+    digits = 1,
+    col.names = c("Measure", "Value"),
+    align = c("l", "r")
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c(
+      "striped",
+      "hover",
+      "condensed"
+    ),
+    font_size = 12
+  )
+
+tbl
+
+save_kable(
+  tbl,
+  file = "../tables/followup_summary.html"
+)
+
+```
+
+# Setup for relative analyses
+
+## Get hazards from rate table object
+
+yearly scale
+
+```{r}
+
+# Get hazards from rate table object
+# yearly scale
+
+#main analysis
+
+case_population$background_hazard <- general.haz(
+  time = case_population$time_to_death_days,
+  rmap = list(
+    age = case_population$rt_agedays,
+    sex = case_population$rt_sex,
+    year = case_population$rt_year
+  ),
+  data = case_population,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+# subgroup analyses
+
+case_population_ef_impaired$background_hazard <- general.haz(
+  time = case_population_ef_impaired$time_to_death_days,
+  rmap = list(
+    age = case_population_ef_impaired$rt_agedays,
+    sex = case_population_ef_impaired$rt_sex,
+    year = case_population_ef_impaired$rt_year
+  ),
+  data = case_population_ef_impaired,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+case_population_ef_normal$background_hazard <- general.haz(
+  time = case_population_ef_normal$time_to_death_days,
+  rmap = list(
+    age = case_population_ef_normal$rt_agedays,
+    sex = case_population_ef_normal$rt_sex,
+    year = case_population_ef_normal$rt_year
+  ),
+  data = case_population_ef_normal,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+case_population_male$background_hazard <- general.haz(
+  time = case_population_male$time_to_death_days,
+  rmap = list(
+    age = case_population_male$rt_agedays,
+    sex = case_population_male$rt_sex,
+    year = case_population_male$rt_year
+  ),
+  data = case_population_male,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+case_population_female$background_hazard <- general.haz(
+  time = case_population_female$time_to_death_days,
+  rmap = list(
+    age = case_population_female$rt_agedays,
+    sex = case_population_female$rt_sex,
+    year = case_population_female$rt_year
+  ),
+  data = case_population_female,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+
+```
+
+
+ # Formula object
+ 
+```{r}
+
+formula_data <- case_population %>%
+  select(
+    -c(
+      id,
+      dead,
+      time_to_death_years,
+      background_hazard,
+      time_to_death_days,
+      index_date
+    ),
+    -starts_with("rt_")
+  )
+
+# Variables to model using splines
+continuous_vars <- c("age", "index_year")
+
+# Survival outcome
+response <- "Surv(time_to_death_years, dead)"
+
+# All remaining variables enter as standard categorical/binary covariates
+categorical_vars <- setdiff(
+  names(formula_data),
+  continuous_vars
+)
+
+# Helper for spline terms
+spline_term <- function(var) {
+  glue("nsx({var}, df = 2)")
+}
+
+# Explicitly define spline terms
+spline_terms <- c(
+  spline_term("age"),
+  spline_term("index_year")
+)
+
+# Build formula
+formula_stpm2 <- as.formula(
+  glue(
+    "{response} ~ {paste(c(spline_terms, categorical_vars), collapse = ' + ')}"
+  )
+)
+
+# Print formula
+formula_stpm2
+
+```
+ 
+# Run relative models
+
+test model parameters using bic
+
+```{r, eval = F}
+
+grid <- tidyr::expand_grid(
+  df_baseline = 3:7,
+  df_tvc_age  = 0:3,
+  df_tvc_sex  = 0:3
+)
+
+bic_table <- grid %>%
+  mutate(
+    bic = purrr::pmap_dbl(
+      list(df_baseline, df_tvc_age, df_tvc_sex),
+      function(df_baseline, df_tvc_age, df_tvc_sex) {
+
+        tvc_list <- list()
+
+        if (df_tvc_age > 0)
+          tvc_list$age <- df_tvc_age
+
+        if (df_tvc_sex > 0)
+          tvc_list$sex <- df_tvc_sex
+
+        if (length(tvc_list) == 0)
+          tvc_list <- NULL
+
+        BIC(
+          stpm2(
+            formula_stpm2,
+            data = case_population,
+            tvc = tvc_list,
+            df = df_baseline,
+            bhazard = background_hazard
+          )
+        )
+
+      }
+    )
+  ) %>%
+  slice_min(bic, n = 1)
+
+saveRDS(
+  bic_table,
+  "../derived_data/bic_table_adjusted_control.RDS"
+)
+
+```
+
+Stratifying by age, sex, index date
+
+```{r}
+
+bic_table <- readRDS(
+  "../derived_data/bic_table_adjusted_control.RDS"
+)
+
+tvc_list <- list()
+
+if (bic_table$df_tvc_age[1] > 0)
+  tvc_list$age <- bic_table$df_tvc_age[1]
+
+if (bic_table$df_tvc_sex[1] > 0)
+  tvc_list$sex <- bic_table$df_tvc_sex[1]
+
+if (length(tvc_list) == 0)
+  tvc_list <- NULL
+
+fpm_model <- stpm2(
+  formula_stpm2,
+  data = case_population,
+  tvc = tvc_list,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+```
+
+
+# Create newdata for predictions
+
+## Relevant data
+
+```{r}
+
+# Extract relevant variables from formula_stpm2
+
+relevant_vars <- all.vars(formula_stpm2) 
+
+control_population <- study_population %>%
+  filter(case == 0) %>% 
+  select(-case) %>% 
+  select(all_of(relevant_vars), starts_with("rt_")) %>% 
+  select(-c(dead, time_to_death_years)) 
+
+```
+
+# LOLE function
+
+```{r}
+
+# Create newdata objects for different scenarios
+
+standardize_data <- function(newdata, primary_var, primary_val, subgroup_var = NULL, subgroup_val = NULL) {
+
+  data_std <- newdata
+
+  # convert names to symbols for tidy evaluation
+  primary_sym <- rlang::sym(primary_var)
+  subgroup_sym <- if (!is.null(subgroup_var)) rlang::sym(subgroup_var) else NULL
+
+  # If standardizing on age, subset to a plausible age band (default 10-year: -5 to +4)
+  if (primary_var == "age") {
+    lower <- primary_val - 5
+    upper <- primary_val + 4
+
+    data_std <- data_std %>%
+      filter((!!primary_sym) >= lower,
+             (!!primary_sym) <= upper)
+  }
+
+  # set primary var
+  data_std <- data_std %>%
+    mutate(!!primary_sym := primary_val)
+
+  if (!is.null(subgroup_var)) {
+
+    data_std <- data_std %>%
+      mutate(!!subgroup_sym := subgroup_val)
+
+    # If we are standardizing over index_year, adjust rt_year accordingly
+    if (subgroup_var == "index_year") {
+      data_std <- data_std %>%
+        mutate(rt_year = parse_date_time(paste0(index_year, "0101"), "ymd"))
+    }
+  }
+
+  return(data_std)
+}
+
+# Predict relative survival from FPM 
+
+
+pred_surv <- function(data, model, timevar) {
+
+  map_dfr(
+    split(timevar, ceiling(seq_along(timevar) / 100)),
+    function(times_subset) {
+
+      pred_data <- tidyr::crossing(
+        data,
+        time_to_death_years = times_subset
+      )
+
+      pred_data$relsurv_individual <- predict(
+        model,
+        newdata = pred_data,
+        type = "surv"
+      )
+
+      res <- pred_data %>%
+        group_by(time_to_death_years) %>%
+        summarise(
+          relsurv = mean(relsurv_individual, na.rm = TRUE),
+          .groups = "drop"
+        )
+
+      rm(pred_data)
+      gc(FALSE)
+
+      res
+
+    }
+  )
+
+}
+
+# Function to calculate expected survival
+
+calc_expected_surv <- function(data, timevar, ratetable) {
+
+  data <- data %>%
+
+    mutate(
+
+      age_d = floor(age * 365.241),
+
+      rt_sex = case_when(
+
+        sex == 1 ~ "male",
+
+        sex == 0 ~ "female",
+
+        TRUE ~ as.character(sex)
+
+      )
+
+    )
+
+  
+
+  map_dfr(timevar, function(t) {
+
+    exp_surv <- survexp(~1,
+
+                        rmap = list(age = age_d, sex = rt_sex, year = rt_year),
+
+                        data = data,
+
+                        ratetable = ratetable,
+
+                        scale = 365.241,
+
+                        times = t * 365.241,
+
+                        method = "ederer")
+
+    
+
+    tibble(
+
+      time_to_death_years = t,
+
+      expsurv = exp_surv$surv
+
+    )
+
+  })
+
+}
+
+# Integration function to calculate LOLE using trapezoidal method
+
+calc_le <- function(surv, time) {
+
+  sum(diff(time) * (head(surv, -1) + tail(surv, -1)) / 2)
+
+}
+
+```
+
+# Calculate LOLE for primary analysis
+
+## Timevar
+
+```{r}
+
+timevar <- seq(
+  min(case_population$time_to_death_years, na.rm = TRUE),
+  100,
+  length.out = 601
+)
+
+```
+
+
+## Function
+
+```{r}
+
+std_populations <- map(
+  c(50,60,70,80),
+  ~ standardize_data(
+      newdata = control_population,
+      primary_var = "age",
+      primary_val = .x
+    )
+)
+
+names(std_populations) <- c(50,60,70,80)
+
+expected_surv_list <- map(
+  std_populations,
+  ~ calc_expected_surv(
+      data = .x,
+      timevar = timevar,
+      ratetable = custom_ratetable_adjusted
+  )
+)
+
+
+calculate_lole <- function(
+    model,
+    std_populations,
+    expected_surv_list,
+    timevar
+){
+
+    map_dfr(
+      seq_along(std_populations),
+      function(i){
+
+          surv_pred <- pred_surv(
+              data = std_populations[[i]],
+              model = model,
+              timevar = timevar
+          )
+
+          exp_surv <- expected_surv_list[[i]]
+
+          if (nrow(surv_pred) != nrow(exp_surv)) {
+            stop(
+              paste0(
+                "Length mismatch: surv_pred=",
+                nrow(surv_pred),
+                ", exp_surv=",
+                nrow(exp_surv)
+              )
+            )
+          }
+
+          acsurv <- surv_pred$relsurv * exp_surv$expsurv
+
+          le <- calc_le(
+            acsurv,
+            timevar
+          )
+
+          le_exp <- calc_le(
+            exp_surv$expsurv,
+            timevar
+          )
+
+          rm(surv_pred, exp_surv, acsurv)
+          gc(FALSE)
+
+          tibble(
+            primary_val = as.numeric(names(std_populations)[i]),
+            lle = le_exp - le
+          )
+      }
+    )
+
+}
+
+```
+
+## point estimate
+
+```{r, eval = F}
+
+point_estimates <- calculate_lole(
+    model = fpm_model,
+    std_populations = std_populations,
+    expected_surv_list = expected_surv_list,
+    timevar = timevar
+)
+
+```
+
+
+## CI
+
+### simulate coefs
+
+```{r}
+
+
+set.seed(123)
+
+beta_sim <- mvrnorm(
+  n = 2000,
+  mu = coef(fpm_model),
+  Sigma = vcov(fpm_model)
+)
+
+bootstrap_lole <- function(i,
+                           beta_sim,
+                           fpm_model,
+                           std_populations,
+                           expected_surv_list,
+                           timevar) {
+
+  sim_model <- fpm_model
+
+  coef(sim_model) <- beta_sim[i, ]
+
+  res <- calculate_lole(
+    model = sim_model,
+    std_populations = std_populations,
+    expected_surv_list = expected_surv_list,
+    timevar = timevar
+  ) %>%
+    mutate(sim = i)
+
+  # clean up large temporary objects
+  rm(sim_model)
+
+  gc(verbose = FALSE)
+
+  res
+}
+
+```
+
+
+### Run CI analysis
+
+```{r, eval = F}
+
+
+ plan(
+   multisession,
+   workers = max(1, parallel::detectCores() - 1)
+ )
+
+simulation_results <- future_map_dfr(
+  seq_len(nrow(beta_sim)),
+  bootstrap_lole,
+
+  beta_sim = beta_sim,
+  fpm_model = fpm_model,
+  std_populations = std_populations,
+  expected_surv_list = expected_surv_list,
+  timevar = timevar,
+
+  .options = furrr_options(
+    seed = TRUE,
+    scheduling = 20,
+    globals = list(
+  beta_sim = beta_sim,
+  fpm_model = fpm_model,
+  std_populations = std_populations,
+  expected_surv_list = expected_surv_list,
+  timevar = timevar,
+
+  bootstrap_lole = bootstrap_lole,
+  calculate_lole = calculate_lole,
+  pred_surv = pred_surv,
+  calc_le = calc_le
+),
+
+    packages = c(
+      "dplyr",
+      "purrr",
+      "tidyr",
+      "rstpm2",
+      "survival"
+    )
+  )
+)
+
+saveRDS(
+  simulation_results,
+  "../derived_data/lole_bootstrap_distribution.rds"
+)
+
+lole_ci <- simulation_results %>%
+  group_by(primary_val) %>%
+  summarise(
+    lle_lb = quantile(lle, 0.025),
+    lle_ub = quantile(lle, 0.975),
+    .groups = "drop"
+  )
+
+final_results <- point_estimates %>%
+  left_join(
+    lole_ci,
+    by = "primary_val"
+  )
+
+
+saveRDS(
+  final_results,
+  "../derived_data/lole_complete_case_control.rds"
+)
+
+plan(sequential)
+
+```
+
+# Plot survival curves
+
+```{r}
+calculate_survival_curves <- function(model,
+                                      age_values,
+                                      timevar,
+                                      control_population,
+                                      ratetable) {
+
+  group_data <- expand_grid(
+    primary_val = age_values,
+    subgroup_val = NA
+  )
+
+  group_data <- group_data %>%
+    mutate(
+      std_data = map2(
+        primary_val,
+        subgroup_val,
+        ~standardize_data(
+          control_population,
+          primary_var = "age",
+          primary_val = .x,
+          subgroup_var = NULL,
+          subgroup_val = .y
+        )
+      )
+    )
+
+  group_data <- group_data %>%
+    mutate(
+      surv_pred = map(
+        std_data,
+        ~pred_surv(.x, model, timevar)
+      ),
+      exp_surv = map(
+        std_data,
+        ~calc_expected_surv(
+          .x,
+          timevar,
+          ratetable
+        )
+      )
+    )
+
+  group_data %>%
+    mutate(
+      merged = map2(
+        surv_pred,
+        exp_surv,
+        ~left_join(
+          .x,
+          .y,
+          by = "time_to_death_years"
+        ) %>%
+          mutate(
+            acsurv = relsurv * expsurv
+          )
+      )
+    )
+
+}
+
+curve_data <- calculate_survival_curves(
+  model = fpm_model,
+  age_values = c(50, 60, 70, 80),
+  timevar = timevar,
+  control_population = control_population,
+  ratetable = custom_ratetable_adjusted
+)
+
+```
+
+
+```{r, eval = F}
+
+survival_curve_data <- curve_data %>%
+  select(age = primary_val, merged) %>%
+  unnest(merged) %>%
+  select(
+    age,
+    time_to_death_years,
+    surv = acsurv,
+    expsurv
+  )
+
+ final_results <- readRDS(
+ "../derived_data/lole_complete_case_control.rds"
+)
+
+lole_annotations <- final_results %>% 
+  mutate(
+    label = sprintf("LLE = %.1f years\n(95%% CI: %.1f-%.1f)", lle, lle_lb, lle_ub)
+  ) %>% 
+  select(age = primary_val, label) %>% 
+  mutate(x_pos = 50, y_pos = 0.95)
+
+# Complete plot code with all styling
+
+plot <- ggplot(survival_curve_data, aes(x = time_to_death_years)) +
+  
+  # Geoms with proper legend mapping
+  geom_ribbon(aes(ymin = surv, ymax = expsurv, fill = "LLE"), alpha = 0.3, color = "black", linewidth = 0.5) +
+  geom_line(aes(y = surv, color = "Overall survival"), linewidth = 1.5) +
+  geom_line(aes(y = expsurv, color = "Expected survival"), linewidth = 1.5) +
+  
+  # LOLE annotations
+  geom_text(
+    data = lole_annotations,
+    aes(x = x_pos, y = y_pos, label = label),
+    hjust = 1, vjust = 1, size = 4.5,
+    family = "Helvetica", fontface = "bold",
+    lineheight = 0.8
+  ) +
+  
+  # Manual legend ordering with equal spacing
+  scale_color_manual(
+    name = NULL,
+    values = c("Overall survival" = "blue3", "Expected survival" = "black"),
+    guide = guide_legend(
+      order = 1,
+      override.aes = list(linewidth = 1.5),
+      direction = "horizontal",
+      label.position = "right",
+      title.position = "top",
+      label.theme = element_text(margin = margin(r = 20)) # Right margin for spacing
+    )
+  ) +
+  
+  scale_fill_manual(
+    name = NULL,
+    values = c("LOLE" = "gray70"),
+    guide = guide_legend(
+      order = 2,
+      override.aes = list(color = "black", linewidth = 0.5, alpha = 0.3),
+      direction = "horizontal",
+      label.position = "right",
+      title.position = "top"
+    )
+  ) +
+  
+  # Facets and axes
+  ggh4x::facet_wrap2(~paste("Age:", age, "years"), ncol = 2, axes = "all", remove_labels = "none") +
+  labs(x = "Time since diagnosis (years)", y = "Survival probability") +
+  scale_x_continuous(breaks = seq(0, 50, 10), limits = c(0, 50), expand = c(0, 0)) +
+  scale_y_continuous(breaks = seq(0, 1, 0.2), limits = c(0, 1), expand = c(0, 0)) +
+  
+  # Theme with perfectly balanced spacing
+  theme_minimal(base_size = 16) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(color = "black", linewidth = 0.5),
+    strip.background = element_rect(
+      fill = "white",
+      color = "black",
+      linewidth = 0.5
+    ),
+    strip.text = element_text(
+      size = 14,
+      face = "bold",
+      margin = margin(t = 5, b = 5)
+    ),
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    legend.justification = "center",
+    legend.spacing.x = unit(1.5, "cm"), # Equal spacing control
+    legend.key.width = unit(1.2, "cm"),
+    legend.key.height = unit(0.6, "cm"),
+    legend.text = element_text(size = 14, margin = margin(l = 5, r = 5)),
+    plot.margin = margin(10, 20, 10, 20), # Wider margins for legend
+    panel.spacing = unit(1.5, "lines")
+  )
+
+# Save with adjusted width
+ggsave(
+  filename = "../figures/complete_case/relative_survival_curve_adjusted_control.tiff", 
+  plot = plot, 
+  dpi = 600, 
+  height = 220, 
+  width = 230, # Increased width for legend space
+  compression = "lzw", 
+  units = "mm", 
+  bg = 'white'
+)
+
+```
+
+# Calculate LOLE for subgroup analyses
+
+```{r, eval = F}
+
+fpm_model_ef_impaired <- stpm2(
+  formula_stpm2,
+  data = case_population_ef_impaired,
+  tvc = tvc_list,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+fpm_model_ef_normal <- stpm2(
+  formula_stpm2,
+  data = case_population_ef_normal,
+  tvc = tvc_list,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+
+lole_ef_impaired <- calculate_lole(
+  model = fpm_model_ef_impaired,
+  std_populations = std_populations,
+  expected_surv_list = expected_surv_list,
+  timevar = timevar
+) %>%
+  mutate(ef = 1)
+
+lole_ef_normal <- calculate_lole(
+  model = fpm_model_ef_normal,
+  std_populations = std_populations,
+  expected_surv_list = expected_surv_list,
+  timevar = timevar
+) %>%
+  mutate(ef = 0)
+
+point_estimates_ef <- bind_rows(
+  lole_ef_impaired,
+  lole_ef_normal
+)
+
+
+set.seed(123)
+
+beta_sim_ef_impaired <- MASS::mvrnorm(
+  n = 1000,
+  mu = coef(fpm_model_ef_impaired),
+  Sigma = vcov(fpm_model_ef_impaired)
+)
+
+set.seed(123)
+
+beta_sim_ef_normal <- MASS::mvrnorm(
+  n = 1000,
+  mu = coef(fpm_model_ef_normal),
+  Sigma = vcov(fpm_model_ef_normal)
+)
+
+run_bootstrap <- function(
+    beta_sim,
+    model,
+    std_populations,
+    expected_surv_list,
+    timevar
+){
+  future_map_dfr(
+    seq_len(nrow(beta_sim)),
+    bootstrap_lole,
+
+    beta_sim = beta_sim,
+    fpm_model = model,
+    std_populations = std_populations,
+    expected_surv_list = expected_surv_list,
+    timevar = timevar,
+
+    .options = furrr_options(
+      seed = TRUE,
+      scheduling = 20,
+
+      globals = list(
+        bootstrap_lole = bootstrap_lole,
+        calculate_lole = calculate_lole,
+        pred_surv = pred_surv,
+        calc_le = calc_le
+      ),
+
+      packages = c(
+        "dplyr",
+        "purrr",
+        "tidyr",
+        "rstpm2",
+        "survival"
+      )
+    )
+  )
+}
+
+simulation_results_ef_impaired <- run_bootstrap(
+  beta_sim_ef_impaired,
+  fpm_model_ef_impaired,
+  std_populations,
+  expected_surv_list,
+  timevar
+)
+
+simulation_results_ef_normal <- run_bootstrap(
+  beta_sim_ef_normal,
+  fpm_model_ef_normal,
+  std_populations,
+  expected_surv_list,
+  timevar
+)
+
+simulation_results_ef_impaired <- simulation_results_ef_impaired %>%
+  mutate(ef = 1)
+
+simulation_results_ef_normal <- simulation_results_ef_normal %>%
+  mutate(ef = 0)
+
+ci_ef_impaired <- simulation_results_ef_impaired %>%
+  group_by(primary_val) %>%
+  summarise(
+    lle_lb = quantile(lle, 0.025),
+    lle_ub = quantile(lle, 0.975),
+    .groups = "drop"
+  ) %>%
+  mutate(ef = 1)
+
+ci_ef_normal <- simulation_results_ef_normal %>%
+  group_by(primary_val) %>%
+  summarise(
+    lle_lb = quantile(lle, 0.025),
+    lle_ub = quantile(lle, 0.975),
+    .groups = "drop"
+  ) %>%
+  mutate(ef = 0)
+
+ci_ef <- bind_rows(
+  ci_ef_impaired,
+  ci_ef_normal
+)
+
+final_results_ef <- point_estimates_ef %>%
+  left_join(
+    bind_rows(ci_ef_impaired, ci_ef_normal),
+    by = c("primary_val", "ef")
+  )
+
+saveRDS(
+  final_results_ef,
+  "../derived_data/lole_subgroup_ef_complete_case.rds"
+)
+
+
+```
+
+
+## Estimate LOLE for subgroups
+
+### Sex
+
+
+```{r}
+
+
+tvc_list_sex <- tvc_list
+
+tvc_list_sex$sex <- NULL
+
+if (length(tvc_list_sex) == 0) {
+  tvc_list_sex <- NULL
+}
+
+formula_stpm2_sex <- formula_stpm2 |> 
+  update(~ . - sex)
+
+fpm_model_male <- stpm2(
+  formula_stpm2_sex,
+  data = case_population_male,
+  tvc = tvc_list_sex,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+fpm_model_female <- stpm2(
+  formula_stpm2_sex,
+  data = case_population_female,
+  tvc = tvc_list_sex,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+std_populations_male <- map(
+  c(50,60,70,80),
+  ~ standardize_data(
+      newdata = control_population,
+      primary_var = "age",
+      primary_val = .x,
+      subgroup_var = "sex",
+      subgroup_val = "1"
+    )
+)
+
+names(std_populations_male) <- c(50,60,70,80)
+
+expected_surv_list_male <- map(
+  std_populations_male,
+  ~ calc_expected_surv(
+      data = .x,
+      timevar = timevar,
+      ratetable = custom_ratetable_adjusted
+  )
+)
+
+std_populations_female <- map(
+  c(50,60,70,80),
+  ~ standardize_data(
+      newdata = control_population,
+      primary_var = "age",
+      primary_val = .x,
+      subgroup_var = "sex",
+      subgroup_val = "0"
+    )
+)
+
+names(std_populations_female) <- c(50,60,70,80)
+
+expected_surv_list_female <- map(
+  std_populations_female,
+  ~ calc_expected_surv(
+      data = .x,
+      timevar = timevar,
+      ratetable = custom_ratetable_adjusted
+  )
+)
+
+lole_male <- calculate_lole(
+  model = fpm_model_male,
+  std_populations = std_populations_male,
+  expected_surv_list = expected_surv_list_male,
+  timevar = timevar
+) %>%
+  mutate(sex = 1)
+
+lole_female <- calculate_lole(
+  model = fpm_model_female,
+  std_populations = std_populations_female,
+  expected_surv_list = expected_surv_list_female,
+  timevar = timevar
+) %>%
+  mutate(sex = 0)
+
+point_estimates_sex <- bind_rows(
+  lole_male,
+  lole_female
+)
+
+set.seed(123)
+
+beta_sim_male <- MASS::mvrnorm(
+  n = 1000,
+  mu = coef(fpm_model_male),
+  Sigma = vcov(fpm_model_male)
+)
+
+simulation_results_male <- run_bootstrap(
+  beta_sim_male,
+  fpm_model_male,
+  std_populations_male,
+  expected_surv_list_male,
+  timevar
+) %>%
+  mutate(sex = 1)
+
+saveRDS(
+  simulation_results_male,
+  "../derived_data/lole_bootstrap_male.rds"
+)
+
+set.seed(123)
+
+beta_sim_female <- MASS::mvrnorm(
+  n = 1000,
+  mu = coef(fpm_model_female),
+  Sigma = vcov(fpm_model_female)
+)
+
+simulation_results_female <- run_bootstrap(
+  beta_sim_female,
+  fpm_model_female,
+  std_populations_female,
+  expected_surv_list_female,
+  timevar
+) %>%
+  mutate(sex = 0)
+
+
+saveRDS(
+  simulation_results_female,
+  "../derived_data/lole_bootstrap_female.rds"
+)
+
+```
+
+
+
+## Visualise subgroup analysis results
+
+```{r}
+
+lole_results_sex <- readRDS("../derived_data/lole_subgroup_sex_complete_case.rds")%>% 
+  rename(age = primary_val, sex = subgroup_val) %>% 
+  mutate(sex = as.factor(case_when(
+        sex == 1 ~ "Male",
+        sex == 0 ~ "Female",
+        TRUE ~ as.character(sex)
+      )))
+
+
+lole_results_ef <- readRDS("../derived_data/lole_subgroup_ef_complete_case.rds") %>% 
+  rename(age = primary_val) %>% 
+  mutate(ef = as.factor(case_when(
+        ef == 1 ~ "<50%",
+        ef == 0 ~ "≥50%",
+        TRUE ~ as.character(ef)
+      )))
+
+library(dplyr)
+library(tidyr)
+library(kableExtra)
+
+# 2. Format and pivot Sex data
+table_sex <- lole_results_sex %>%
+  mutate(est_ci = sprintf("%.2f (%.2f, %.2f)", lle, lle_lb, lle_ub)) %>%
+  select(age, sex, est_ci) %>%
+  pivot_wider(names_from = sex, values_from = est_ci)
+
+# 3. Format and pivot Ejection Fraction (EF) data
+table_ef <- lole_results_ef %>%
+  mutate(est_ci = sprintf("%.2f (%.2f, %.2f)", lle, lle_lb, lle_ub)) %>%
+  select(age, ef, est_ci) %>%
+  pivot_wider(names_from = ef, values_from = est_ci)
+
+# 4. Merge tibbles by age
+final_table_data <- left_join(table_sex, table_ef, by = "age") %>%
+  rename(Age = age)
+
+# 5. Build and style the kableExtra HTML table
+html_kable <- final_table_data %>%
+  kbl(
+    format = "html", 
+    align = "c",
+    caption = "Loss in Life Expectancy (LLE) with 95% Confidence Intervals"
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+    full_width = FALSE,
+    position = "center"
+  ) %>%
+  add_header_above(c(" " = 1, "Sex" = 2, "Ejection Fraction (EF)" = 2)) %>%
+  column_spec(1, bold = TRUE, border_right = TRUE) %>%
+  column_spec(3, border_right = TRUE)
+
+# 6. Export to HTML file
+save_kable(html_kable, file = "lole_results_table.html")
+
+
+# Calculate global y-axis limits (to sync both panels)
+y_min <- floor(min(c(lole_results_sex$lle_lb, lole_results_ef$lle_lb)))
+y_max <- ceiling(max(c(lole_results_sex$lle_ub, lole_results_ef$lle_ub)))
+y_breaks <- seq(y_min, y_max, by = 1)  # Adjust based on your data
+
+
+# Journal-optimized theme (full-page)
+theme_journal_full <- function() {
+  theme_minimal(base_family = "Helvetica") +
+    theme(
+      # Axes
+      axis.line = element_line(color = "black", linewidth = 0.5),
+      axis.ticks = element_line(color = "black", linewidth = 0.5),
+      axis.text = element_text(size = 11, color = "black"),  # Larger text
+      axis.title = element_text(size = 12, face = "bold"),
+      
+      # Legend
+      legend.position = "top",
+      legend.title = element_text(size = 11, face = "bold"),
+      legend.text = element_text(size = 10),
+      legend.spacing.x = unit(0.3, "cm"),  # More spacing
+      
+      # Grid
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_line(linewidth = 0.25, color = "gray90"),
+      
+      # Margins
+      plot.margin = margin(1, 1, 1, 1, "cm")  # Wider margins
+    )
+}
+
+plot_sex <- ggplot(lole_results_sex, aes(x = age, y = lle, color = sex, shape = sex)) +
+geom_point(
+  position = position_dodge(width = 2.2), 
+  size = 2.2,  # Smaller than before (was 2.5)
+  stroke = 0    # No border for maximum minimalism
+) +
+  geom_errorbar(
+    aes(ymin = lle_lb, ymax = lle_ub),
+    position = position_dodge(width = 2.2),   # Match dodge width
+    width = 0.18,                            # Original error bar width
+    linewidth = 0.8                          # Original thickness
+  ) +
+  scale_color_manual(
+    values = c("Male" = "#3574b2", "Female" = "#f4a582"),
+    name = "Sex"
+  ) +
+  scale_shape_manual(
+    values = c("Male" = 16, "Female" = 15),
+    name = "Sex"
+  ) +
+  scale_x_continuous(
+    breaks = c(50, 60, 70, 80),
+    labels = c("50", "60", "70", "80"),
+    limits = c(45, 85)
+  ) +
+  scale_y_continuous(
+    limits = c(y_min, y_max),
+    breaks = y_breaks
+  ) +
+  labs(
+    x = NULL,
+    y = NULL
+  ) +
+  theme_journal_full()
+
+plot_ef <- ggplot(lole_results_ef, aes(x = age, y = lle, color = ef, shape = ef)) +
+  geom_point(
+  position = position_dodge(width = 2.2), 
+  size = 2.2,  # Smaller than before (was 2.5)
+  stroke = 0    # No border for maximum minimalism
+) +
+  geom_errorbar(
+    aes(ymin = lle_lb, ymax = lle_ub),
+    position = position_dodge(width = 2.2),
+    width = 0.18,                           # Original width
+    linewidth = 0.8
+  ) +
+  scale_color_manual(
+    values = c("<50%" = "#d13838", "≥50%" = "#5a9e54"),
+    name = "Ejection Fraction"
+  ) +
+  scale_shape_manual(
+    values = c("<50%" = 18, "≥50%" = 17),
+    name = "Ejection Fraction"
+  ) +
+  scale_x_continuous(
+     breaks = c(50, 60, 70, 80),
+    labels = c("50", "60", "70", "80"),
+    limits = c(45, 85)
+  ) +
+  scale_y_continuous(
+    limits = c(y_min, y_max),
+    breaks = y_breaks,
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_journal_full() 
+
+combined_plot <- plot_grid(
+  plot_sex, plot_ef,
+  nrow = 1,
+  align = "h",          # Align horizontally to synchronize panel widths
+  axis = "tb",          # Align top and bottom axes perfectly
+  rel_widths = c(1, 1), # Maintain an exact 50/50 visual balance
+  labels = "AUTO"       # Automatically add "A" and "B" panel labels
+)
+
+
+# Add y-axis label (left side, rotated)
+final_plot <- ggdraw(combined_plot) +
+  # Y-axis label (left, rotated)
+  draw_label(
+    "Loss in Life Expectancy (years)",
+    x = 0.02,          # Left edge
+    y = 0.5,           # Vertical center
+    angle = 90,        # Rotate 90°
+    hjust = 0.5,       # Center vertically
+    vjust = 0.5,
+    size = 11,
+    fontfamily = "Helvetica"
+  ) +
+  # X-axis label (bottom, centered)
+  draw_label(
+    "Age (years)",
+    x = 0.5,           # Horizontal center
+    y = 0.02,          # Just above bottom edge
+    hjust = 0.5,
+    vjust = 0,
+    size = 11,
+    fontfamily = "Helvetica"
+  )
+
+# Save (Full-page dimensions)
+
+ggsave(
+  "../figures/complete_case/subgroup_analysis_complete_case_control.tiff",
+  final_plot,
+  width = 180,       # Full-page width (mm)
+  height = 120,      # 2/3 ratio
+  units = "mm",
+  dpi = 600,
+  bg = "white",
+  compression = "lzw"
+)
+
+```
+
+# Calendar year
+
+## Calendar year plot
+
+analysis
+
+```{r, eval = F}
+
+
+
+lole_results_year <- expand_grid(
+  age = c(50,60,70,80),
+  index_year = seq(
+    min(case_population$index_year),
+    max(case_population$index_year),
+    by = 1
+  )
+) %>%
+  mutate(
+    std_data = map2(
+      age,
+      index_year,
+      ~ standardize_data(
+          newdata = control_population,
+          primary_var = "age",
+          primary_val = .x,
+          subgroup_var = "index_year",
+          subgroup_val = .y
+      )
+    )
+  ) %>%
+  mutate(
+    surv_pred = map(
+      std_data,
+      ~ pred_surv(
+          data = .x,
+          model = fpm_model,
+          timevar = timevar
+      )
+    ),
+    
+    exp_surv = map(
+      std_data,
+      ~ calc_expected_surv(
+          data = .x,
+          timevar = timevar,
+          ratetable = custom_ratetable_adjusted
+      )
+    )
+  ) %>%
+  mutate(
+    lle = map2_dbl(
+      surv_pred,
+      exp_surv,
+      ~{
+        acsurv <- .x$relsurv * .y$expsurv
+        
+        le <- calc_le(
+          surv = acsurv,
+          time = timevar
+        )
+        
+        le_exp <- calc_le(
+          surv = .y$expsurv,
+          time = timevar
+        )
+        
+        le_exp - le
+      }
+    )
+  )
+
+
+
+```
+
+graph 
+
+```{r}
+
+year_breaks <- seq(min(lole_results_year$index_year), max(lole_results_year$index_year), by = 2)
+
+# Define colors and shapes for age groups (distinct from previous plots)
+age_colors <- c(
+  "50" = "#4daf4a",  # Green
+  "60" = "#984ea3",  # Purple
+  "70" = "#ff7f00",  # Orange
+  "80" = "#e41a1c"   # Red
+)
+
+time_trend_age_smooth <- lole_results_year %>% 
+  mutate(age = as.character(age)) %>% 
+  ggplot(aes(x = index_year, y = lle, 
+                                    color = age, group = age)) +
+  # data points
+  geom_point(size = 2, alpha = 0.6) +
+  
+  # LOESS trend line
+  geom_smooth(method = "loess", se = FALSE, linewidth = 1.2, span = 0.75) +
+  
+  # Color scale and axes
+  scale_color_manual(values = age_colors, name = "Age") +
+  scale_x_continuous(
+    breaks = seq(2006, 2021, by = 2),
+    minor_breaks = seq(2006, 2021, by = 1),
+    expand = c(0.02, 0.02)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 8),
+    breaks = seq(0, 8, by = 2)
+  ) +
+  
+  labs(
+    x = "Calendar year at diagnosis",
+    y = "Loss in Life Expectancy (years)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.major = element_line(linewidth = 0.25, color = "gray90"),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line(linewidth = 0.5),
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+# save calendar year subgroup analysis plot
+ggsave("../figures/complete_case/lole_time_trend_by_age_loess.tiff", 
+       plot = time_trend_age_smooth,
+       width = 180, height = 120, units = "mm",
+       dpi = 600, bg = "white", compression = "lzw")
+
+
+```
+

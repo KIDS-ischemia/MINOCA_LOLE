@@ -1,0 +1,397 @@
+---
+title: "Excess hazard"
+author: "Jonathan Tjerkaski"
+date: "2026-10-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Aim
+
+Run flexible survival parametric model to examine excess hazard over time following a MINOCA
+
+# Load packages
+
+```{r}
+
+# Packages
+library(tidyverse)
+library(broom)
+library(lubridate)
+library(glue) # used to create formula object
+library(rlang) # used for complex tidyverse expressions 
+library(naniar) # To examine missing data
+library(scales) # For controlling axis breaks
+library(cowplot) # to combine plots
+library(arrow) # helps read the data correctly since it comes from parquet files
+library(fs) # Handling directories
+# Modeling pkgs
+library(survival)
+
+library(furrr)
+library(future)
+
+library(rstpm2) # FPM
+library(cuRe) # Prediction functions
+
+
+
+```
+
+# Load patient data
+
+```{r}
+
+study_population <- readRDS(
+  "../derived_data/study_population.rds"
+  ) %>%
+   # Create dummies for factor vars
+  fastDummies::dummy_columns(
+    select_columns = c("educ", "income"),
+    remove_selected_columns = T,
+    remove_first_dummy = TRUE #avoid issues with multicollinearity
+    ) %>%
+  # remove missing categories for dummy vars
+  select(-ends_with("_NA"), - c(exit, dob, year)) %>% 
+  select(-c(ef, st_elevation, acute_heart_failure))
+
+study_population_ef <- readRDS(
+  "../derived_data/study_population.rds"
+  ) %>%
+   # Create dummies for factor vars
+  fastDummies::dummy_columns(
+    select_columns = c("educ", "income"),
+    remove_selected_columns = T,
+    remove_first_dummy = TRUE #avoid issues with multicollinearity
+    ) %>%
+  # remove missing categories for dummy vars
+  select(-ends_with("_NA"), - c(exit, dob, year)) %>% 
+  select(-c(st_elevation, acute_heart_failure))
+
+```
+
+# Check missing 
+
+```{r, eval = F}
+
+missing_data <- miss_var_summary(
+  study_population
+  )
+
+```
+
+# Complete cases
+
+```{r}
+
+study_population <- study_population %>%  drop_na()
+
+```
+
+# Read custom ratetable objects
+
+```{r}
+
+custom_ratetable_adjusted <- readRDS(file = "../derived_data/adjusted_ratetable_control.RDS") 
+
+```
+
+# Select cases
+
+```{r}
+
+case_population <- study_population %>% 
+  filter(case == 1) %>% 
+  select(-case)
+
+```
+
+
+# Setup for relative analyses
+
+## Get hazards from ratetable object
+
+yearly scale
+
+```{r}
+
+# Get hazards from ratetable object
+# yearly scale
+case_population$background_hazard <- general.haz(
+  time = case_population$time_to_death_days,
+  rmap = list(
+    age = case_population$rt_agedays,
+    sex = case_population$rt_sex,
+    year = case_population$rt_year
+  ),
+  data = case_population,
+  ratetable = custom_ratetable_adjusted,
+  scale = 365.24
+)
+
+```
+
+
+ # Formula object
+ 
+```{r}
+
+formula_data <- case_population %>%
+  select(-c(id, dead,  time_to_death_years, background_hazard, time_to_death_days, index_date), - starts_with("rt_"))
+
+# Define variable groups
+continuous_vars <- c("age", "index_year")
+interaction_vars <- c("sex")  # All interaction terms together
+response <- "Surv(time_to_death_years, dead)"
+
+# Identify categorical variables automatically (excluding defined ones)
+categorical_vars <- setdiff(names(formula_data), c(continuous_vars, interaction_vars, response))
+
+# Helper for spline terms
+spline_term <- function(var) {
+  glue("nsx({var}, df = 2)")
+}
+
+# Explicitly define spline terms
+spline_terms <- c(
+  spline_term("age"),
+  spline_term("index_year")
+)
+
+# Build formula
+formula_stpm2 <- as.formula(
+  glue(
+    "{response} ~ {paste(c(spline_terms, categorical_vars), collapse = ' + ')}"
+  )
+)
+
+# Print formula
+formula_stpm2
+
+
+```
+ 
+# Run relative models
+
+Stratifying by age, sex, index date
+
+```{r}
+
+ bic_table <- readRDS(
+  "../derived_data/bic_table_adjusted_control.RDS"
+)
+
+tvc_list <- list()
+
+if (bic_table$df_tvc_age[1] > 0)
+  tvc_list$age <- bic_table$df_tvc_age[1]
+
+if (bic_table$df_tvc_sex[1] > 0)
+  tvc_list$sex <- bic_table$df_tvc_sex[1]
+
+if (length(tvc_list) == 0)
+  tvc_list <- NULL
+
+fpm_model <- stpm2(
+  formula_stpm2,
+  data = case_population,
+  tvc = tvc_list,
+  df = bic_table$df_baseline[1],
+  bhazard = background_hazard
+)
+
+```
+
+
+# Create newdata for predictions
+
+## Relevant data
+
+```{r}
+
+# Extract relevant variables from formula_stpm2
+
+relevant_vars <- all.vars(formula_stpm2) 
+
+control_population <- study_population %>%
+  filter(case == 0) %>% 
+  select(-case) %>% 
+  select(all_of(relevant_vars), starts_with("rt_")) %>% 
+  select(-c(dead, time_to_death_years)) 
+
+```
+
+# LOLE function
+
+```{r}
+
+# Create newdata objects for different scenarios
+
+standardize_data <- function(newdata, primary_var, primary_val, subgroup_var = NULL, subgroup_val = NULL) {
+
+  data_std <- newdata
+
+  # convert names to symbols for tidy evaluation
+  primary_sym <- rlang::sym(primary_var)
+  subgroup_sym <- if (!is.null(subgroup_var)) rlang::sym(subgroup_var) else NULL
+
+  # If standardizing on age, subset to a plausible age band (default 10-year: -5 to +4)
+  if (primary_var == "age") {
+    lower <- primary_val - 5
+    upper <- primary_val + 4
+
+    data_std <- data_std %>%
+      filter((!!primary_sym) >= lower,
+             (!!primary_sym) <= upper)
+  }
+
+  # set primary var
+  data_std <- data_std %>%
+    mutate(!!primary_sym := primary_val)
+
+  if (!is.null(subgroup_var)) {
+
+    data_std <- data_std %>%
+      mutate(!!subgroup_sym := subgroup_val)
+
+    # If we are standardizing over index_year, adjust rt_year accordingly
+    if (subgroup_var == "index_year") {
+      data_std <- data_std %>%
+        mutate(rt_year = parse_date_time(paste0(index_year, "0101"), "ymd"))
+    }
+  }
+
+  return(data_std)
+}
+
+# Predict relative hazard from FPM
+pred_haz <- function(data, model, timevar) {
+
+  map_dfr(timevar, function(t) {
+
+    pred_data <- data %>%
+      mutate(time_to_death_years = t)
+
+    pred <- predict(
+      model,
+      newdata = pred_data,
+      type = "haz"
+    )
+
+    tibble(
+      time_to_death_years = t,
+      relhaz = mean(pred, na.rm = TRUE)
+    )
+
+  }) %>%
+    filter(!is.na(relhaz) & !is.nan(relhaz))
+
+}
+
+```
+
+# Calculate Excess hazard for primary analysis
+
+```{r, eval = F}
+
+
+
+# Calculate excess hazards for primary analysis
+timevar <- c(
+  seq(0.001, 1, by = 0.01),   # ≈3.7-day resolution first year
+  seq(1.05, 5, by = 0.05),    # ~18-day resolution
+  seq(5.1, 20, by = 0.1),     # ~1.2-month resolution
+  seq(20.5, 50, by = 0.5),    # 6-month resolution
+  seq(51, 100, by = 1)        # yearly resolution
+)
+
+
+group_data <- expand_grid(
+  primary_val = c(50, 60, 70, 80),
+  subgroup_val = c(NA)
+)
+# Step 1: Standardize data
+group_data <- group_data %>%
+  mutate(std_data = map2(primary_val, subgroup_val,
+                         ~standardize_data(control_population, primary_var = "age", .x, subgroup_var = NULL, .y)))
+
+# Step 2: Predict relative hazards
+group_data <- group_data %>%
+  mutate(haz_pred = map(std_data, ~pred_haz(.x, fpm_model, timevar)))
+# Step 3: Unnest to long format
+final_results <- group_data %>%
+  select(primary_val, haz_pred) %>%
+  unnest(haz_pred) %>%
+  rename(
+  age = primary_val,
+  time = time_to_death_years,
+  excess_hazard = relhaz
+)
+
+
+saveRDS(object = final_results, file = "../derived_data/relative_hazards_complete_case_new.rds")
+
+```
+
+plot
+
+```{r}
+
+# Load the data
+data <- readRDS("../derived_data/relative_hazards_complete_case_new.rds")
+
+# Filter data to time <= 50 years and convert to per 1000 person-years
+data_plot <- data %>%
+  filter(time <= 10) %>%
+  mutate(
+    age = factor(age),
+    age_label = paste0("Age: ", age, " years"),  # Create new label with "years"
+    excess_hazard_1000py =
+    excess_hazard * 1000  # Convert to events per 1000 person-years
+  ) %>% 
+  filter(excess_hazard_1000py > 0)
+
+library(ggh4x)
+
+library(scales)
+
+p <- ggplot(data_plot, aes(x = time, y = excess_hazard_1000py)) + 
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.5) +
+  geom_line(linewidth = 1, color = "#1F77B4") + 
+  ggh4x::facet_wrap2(~ age_label, ncol = 2, axes = "all", remove_labels = "none") + 
+  labs(
+    x = "Time since diagnosis (years)", 
+    y = expression("Excess mortality rate per 1000 person-years (pseudo-log"["10"]*" scale)")
+  ) + 
+  scale_x_continuous(breaks = seq(0, 10, by = 1), limits = c(0, 10)) + 
+  # Use pseudo_log_trans to allow 0 and negative values on the axis
+  scale_y_continuous(
+    trans = pseudo_log_trans(sigma = 1, base = 10),
+    breaks = c(0, 1, 3, 10, 30, 100) # Customize these numbers to fit your data range
+  ) + 
+  theme_minimal() + 
+  theme( 
+    panel.background = element_rect(fill = "white", color = NA), 
+    plot.background = element_rect(fill = "white", color = NA), 
+    strip.background = element_rect(fill = "white", color = "black"), 
+    strip.text = element_text(face = "bold") 
+  )
+
+# Save as compressed TIFF
+ggsave(
+  filename = "../figures/complete_case/relative_hazards_plot_log_scale.tiff",
+  plot = p,
+  device = "tiff",
+  width = 254,  # 10 inches = 254 mm
+  height = 152.4,  # 6 inches = 152.4 mm
+  units = "mm",
+  dpi = 600,
+  compression = "lzw"
+)
+
+```
+
+

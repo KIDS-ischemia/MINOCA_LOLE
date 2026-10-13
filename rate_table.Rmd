@@ -1,0 +1,463 @@
+---
+title: "Rate table"
+author: "Jonathan Tjerkaski"
+date: "2026-10-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Aim
+
+Create a custom adjusted rate table in order to later run flexible survival parametric model to examine excess mortality in MINOCA patients after adjusting for confounders
+
+# Load packages
+
+```{r}
+
+library(tidyverse)
+library(broom)
+library(lubridate)
+library(survival)
+library(rstpm2)
+library(relsurv)
+library(cuRe)
+
+```
+
+# Load data
+
+```{r}
+
+study_population <- readRDS("../derived_data/study_population.rds")
+
+```
+
+# Get population data from HMD
+
+```{r}
+
+# obtaiend from HMD at https://www.mortality.org/Country/Country?cntr=SWE
+
+ratetable_sweden <- relsurv::transrate.hmd("../raw_data/mltper_1x1.txt", "../raw_data/fltper_1x1.txt")
+
+```
+
+# Data preparation
+
+```{r}
+
+study_population <- readRDS("../derived_data/study_population.rds") %>%
+   # Create dummies for factor vars
+  fastDummies::dummy_columns(
+    select_columns = c("educ", "income"),
+    remove_first_dummy = TRUE #avoid issues with multicollinearity
+    ) %>%
+  select(-c(educ, income)) %>% 
+  select(-ends_with("_NA")) 
+  
+ 
+```
+
+# Analyze comparator data
+
+## select Comparators only
+
+```{r}
+
+comparators_dummy <- study_population %>%
+  filter(case == 0) %>% 
+  select(-c(ef, acute_heart_failure, 
+            case)) %>% 
+  drop_na()
+
+```
+
+# Median follow up and n events
+
+```{r}
+
+report <- comparators_dummy %>%
+  mutate(
+    time_to_death_days = as.numeric(time_to_death_days),
+    dead = as.integer(dead == 1)
+  ) %>%
+  survfit(Surv(time_to_death_days, 1 - dead) ~ 1, data = .) %>%
+  glance() %>%           # gives median, conf.low, conf.high, etc.
+  transmute(
+    n        = nrow(comparators_dummy),
+    deaths   = sum(comparators_dummy$dead == 1, na.rm = TRUE),
+    median_followup_days = median,
+    median_LCL_days      = conf.low,
+    median_UCL_days      = conf.high,
+    median_followup_years = median / 365.25,
+    median_LCL_years      = conf.low / 365.25,
+    median_UCL_years      = conf.high / 365.25
+  )
+
+```
+
+## Split calendar time into 1-year intervals
+
+```{r}
+
+comp_dummy_split <- survSplit(Surv(decimal_date(index_date), decimal_date(exit), dead, type = "mstate") ~ .,
+  data = comparators_dummy, cut = seq(2006, 2024, by = 1),
+  event = "dead", episode = "period"
+) %>%
+  # changed word "censor" to 0, so to keep it consistent with original definition
+  mutate(dead = as.numeric(ifelse(as.character(dead) == "censor",
+    "0", as.character(dead)
+  )))
+
+```
+
+## Age as time scale
+
+For downstream analysis, we want age as primary time scale;
+Calculate age at entry and age at exit
+Also, it would be nice to have the period expressed as actual starting year of the time interval; see ?survSplit for its definition (i.e. 1 = before first interval)
+
+```{r}
+
+comp_dummy_split <-
+  mutate(
+    comp_dummy_split,
+    age_start = tstart - decimal_date(dob),
+    age_stop = tstop - decimal_date(dob),
+    period = 2006 + period - 2
+  )
+
+```
+
+## Fit Flexible parametric model
+
+Test different models
+
+```{r, eval = F}
+
+grid <- tidyr::expand_grid(
+  df_baseline = 3:7,
+  df_tvc_sex  = 0:3
+)
+
+bic <- grid %>%
+  mutate(
+    bic = purrr::pmap_dbl(
+      list(df_baseline, df_tvc_sex),
+      function(df_baseline, df_tvc_sex) {
+
+        tvc_list <- list()
+
+        if (df_tvc_sex > 0) {
+          tvc_list$sex <- df_tvc_sex
+        }
+
+        if (length(tvc_list) == 0) {
+          tvc_list <- NULL
+        }
+
+        BIC(
+          stpm2(
+            Surv(
+              time = age_start,
+              time2 = age_stop,
+              event = dead == 1
+            ) ~
+              sex +
+              nsx(index_year, df = 2) +
+              any_psychiatric_disorder +
+              antiplatelet_medication +
+              lipid_lowering_medication +
+              foreign_born +
+              stroke +
+              ckd +
+              copd +
+              diabetes +
+              pad +
+              cancer +
+              hypertension +
+              married +
+              educ_2 +
+              educ_3 +
+              income_Medium +
+              income_High,
+            data = comp_dummy_split,
+            tvc  = tvc_list,
+            df   = df_baseline
+          )
+        )
+
+      }
+    )
+  )
+
+top_picks_adjusted_rate_table <- bic %>%
+  slice_min(bic, n = 1)
+
+saveRDS(
+  top_picks_adjusted_rate_table,
+  "../derived_data/top_picks_adjusted_rate_table.rds"
+)
+
+```
+
+
+fit flexible parametric model - Requires a lot of RAM
+
+```{r, eval = F}
+
+top_picks_adjusted_rate_table <- readRDS(
+  "../derived_data/top_picks_adjusted_rate_table.rds"
+)
+
+tvc_list <- list()
+
+if (top_picks_adjusted_rate_table$df_tvc_sex[1] > 0) {
+  tvc_list$sex <- top_picks_adjusted_rate_table$df_tvc_sex[1]
+}
+
+if (length(tvc_list) == 0) {
+  tvc_list <- NULL
+}
+
+fpm_adjusted <- comp_dummy_split %>%
+  stpm2(
+    Surv(
+      time = age_start,
+      time2 = age_stop,
+      event = dead == 1
+    ) ~
+      sex +
+      nsx(index_year, df = 2) +
+      any_psychiatric_disorder +
+      antiplatelet_medication +
+      lipid_lowering_medication +
+      foreign_born +
+      stroke +
+      ckd +
+      copd +
+      diabetes +
+      pad +
+      cancer +
+      hypertension +
+      married +
+      educ_2 +
+      educ_3 +
+      income_Medium +
+      income_High,
+    data = .,
+    tvc  = tvc_list,
+    df   = top_picks_adjusted_rate_table$df_baseline[1]
+  )
+
+saveRDS(
+  fpm_adjusted,
+  "../derived_data/mod_stpm2_adjusted.rds"
+)
+
+```
+
+
+# Make predictions from the flexible parametric model
+
+## Load fpm model object created above
+
+```{r}
+
+fpm_adjusted  <-readRDS(
+  "../derived_data/mod_stpm2_adjusted.rds"
+  )
+
+```
+
+## Prediction comparator population
+
+```{r}
+
+## Use comparator population
+
+comparators_prediction <- comp_dummy_split %>% 
+  mutate(age_stop = floor(age_stop))
+
+```
+
+
+## Predict on comparator population
+
+```{r}
+
+comparators_prediction$predicted_hazards <- predict(
+  fpm_adjusted,
+  newdata = comparators_prediction,
+  type = "hazard"
+)
+
+
+```
+
+## average Estimates
+
+```{r}
+
+adjusted_hazards <- comparators_prediction %>%
+   mutate(sex = as.factor(ifelse(sex == 1, "Male", "Female"))) %>% 
+  select(sex, age_stop, period, predicted_hazards) %>%
+  group_by(sex, age_stop, period) %>%
+  summarise(mean_predicted_hazard = mean(predicted_hazards)) %>%
+  ungroup() %>%
+  mutate(
+    prob = exp(-mean_predicted_hazard)
+  )  %>%
+  # and rename
+  rename(
+    sex = sex,
+    age = age_stop,
+    year = period
+  )
+
+```
+
+## format official swedish population values
+
+```{r}
+
+general_sweden <- popEpi::ratetable_to_long_df(ratetable_sweden) %>%
+  tibble() %>%
+  rename(value_general_pop = value) %>%
+  mutate(
+    age = as.numeric(age),
+    year = as.numeric(year),
+    sex = ifelse(sex == "male", "Male", "Female"),
+    value_general_pop = value_general_pop * 365.241
+  ) # Convert from daily to yearly
+
+```
+
+
+## Add year 2024
+
+```{r}
+
+general_sweden <- general_sweden %>% 
+  filter(year == 2023) %>% 
+  mutate(year = 2024) %>% 
+  bind_rows(general_sweden)
+
+```
+
+
+## join average estimates with general population data
+
+```{r}
+
+adjusted_hazards <- adjusted_hazards %>%
+  left_join(general_sweden, by = c("age" = "age", "sex" = "sex", "year" = "year")) %>%
+  mutate(ratio = mean_predicted_hazard / value_general_pop) %>%
+  # we remove very high ages as they are so high we cannot fit a model with them.
+  filter(age <= 100) %>% 
+  # format values for modeling
+  mutate(male = ifelse(sex == "Male", 1, 0))
+
+
+
+```
+
+## Fit linear model to predict smoothed survival/hazards
+
+```{r}
+
+# We create a set with all rows from general_sweden, to make it easier to predict on later
+prediction_grid <- general_sweden %>%
+  filter(year >= 2006 & age <= 100) %>% # We do not need the full length
+  mutate(
+    male = ifelse(sex == "Male", 1, 0), # binary for the regression model
+  )
+
+smoothed_hazards_data <- adjusted_hazards %>%  nest() %>% 
+    ungroup() %>% 
+  mutate(lin_reg = map(data, ~ lm(
+    ratio ~ nsx(age, df = 2, derivs = c(1, 1)) +
+      nsx(year, df = 2, derivs = c(1, 1)) + nsx(value_general_pop, df = 2, derivs = c(1, 1)) +
+      nsx(male, df = 1),
+    data = .x
+  ))) %>% 
+mutate(predictions = map(lin_reg, ~ mutate(.data = prediction_grid, smoothed_ratio = predict(.x, prediction_grid)))) %>% 
+  select(predictions) %>% 
+  unnest(predictions) %>% 
+  left_join(adjusted_hazards, join_by(age, year, sex, 
+                                      value_general_pop, male)) %>%
+  mutate(smoothed_hazards = smoothed_ratio * value_general_pop)
+
+
+```
+
+
+# Create ratetable and final hazard dataframe
+
+## Mortality rates
+
+```{r}
+
+mortalityrates_custom_adjusted <- smoothed_hazards_data %>%
+  select(age, year, sex, smoothed_hazards) %>%
+  rename(yearly_hazards = smoothed_hazards) %>%
+  mutate(
+    daily_hazards = yearly_hazards / 365.241,
+    prob = exp(-yearly_hazards)
+  )
+
+```
+
+
+## create rate table
+
+```{r}
+
+create_rate_table <- function(general_population_data, data) {
+    
+   input_data <- {{general_population_data}}
+  
+  to_rt <- input_data %>%
+      left_join(data, by = join_by(age, year, sex)) %>%
+      mutate(
+        value = ifelse(is.na(yearly_hazards), value_general_pop, yearly_hazards), # gives us 110-year olds hazards.
+        prob = exp(-value)
+      ) %>%
+      filter(year >= 2006 & year <= 2024)
+  
+    male <- to_rt %>%
+      filter(sex == "Male") %>%
+      select(age, year, prob) %>%
+      pivot_wider(names_from = year, values_from = prob) %>%
+      column_to_rownames(var = "age") %>%
+      as.matrix()
+    
+    female <- to_rt %>%
+      filter(sex == "Female") %>%
+      select(age, year, prob) %>%
+      pivot_wider(names_from = year, values_from = prob) %>%
+      column_to_rownames(var = "age") %>%
+      as.matrix()
+    
+  rate_table <-  relsurv::transrate(men = male, women = female, yearlim = c(2006, 2024))
+    
+  return(rate_table)
+  
+  }
+
+custom_ratetable <- create_rate_table(filter(general_sweden, age <= 100), mortalityrates_custom_adjusted) 
+
+```
+
+## Save adjusted custom rate table
+
+```{r}
+
+saveRDS(custom_ratetable,
+  file = "../derived_data/adjusted_ratetable_control.RDS")
+
+```
+
