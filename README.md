@@ -1,6 +1,6 @@
 # MINOCA_LOLE
 
-Code for estimation of loss in life expectancy (LOLE) after MINOCA using relative survival methods.
+Code for estimation of loss in life expectancy (LLE) after MINOCA using relative survival methods.
 
 ## Contents
 
